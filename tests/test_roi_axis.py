@@ -52,6 +52,7 @@ def test_roi_markers_follow_rendered_axis_and_preserve_mz(tmp_path, monkeypatch)
     monkeypatch.setattr(window, "_calculate_and_display_statistics_throttled", lambda: None)
 
     waveform = SimpleNamespace(
+        instrument="picoscope",
         sample_unit="mV",
         mz=np.array([100, 200, 400]),
         f_AC_kHz=np.array([60, 20, 10]),

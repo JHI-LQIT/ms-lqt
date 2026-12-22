@@ -11,8 +11,12 @@ mqtt:
   # MQTT broker port (default: 1883)
   broker_port: 1883
 
-  # Topic to subscribe to for incoming waveforms
+  # Select picoscope (default) or mcs. Only the selected topic is subscribed.
+  instrument: picoscope
+
+  # Scope WAVE/JSON and MCS1 v2.0 input topics are independently remembered.
   input_topic: lqt/picoscope/waveform
+  mcs_input_topic: mcs/mcs01/data
 
   # Trap settings are required for m/z conversion. Collector metadata is optional.
   trapping_parameters_topic: lqt/trapping/parameters

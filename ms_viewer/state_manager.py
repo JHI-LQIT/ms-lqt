@@ -30,6 +30,8 @@ def load_state(path: str) -> Dict[str, Any]:
             "broker_host": "localhost",
             "broker_port": 1883,
             "input_topic": "lqt/picoscope/waveform",
+            "instrument": "picoscope",
+            "mcs_input_topic": "mcs/mcs01/data",
             "output_topic": "lqt/lqt_ms/republish",
             "statistics_topic": "lqt/lqt_ms/statistics",
             "trapping_parameters_topic": "lqt/trapping/parameters",
@@ -135,6 +137,10 @@ def load_state(path: str) -> Dict[str, Any]:
         # Merge MQTT config
         if "mqtt" in state and isinstance(state["mqtt"], dict):
             merged_state["mqtt"].update(state["mqtt"])
+
+        if merged_state["mqtt"]["instrument"] not in ("picoscope", "mcs"):
+            logger.warning("Unknown instrument in config; using PicoScope")
+            merged_state["mqtt"]["instrument"] = "picoscope"
 
         # Merge GUI state
         if "gui" in state and isinstance(state["gui"], dict):

@@ -10,7 +10,8 @@ from .waveform_data import WaveformData
 
 def _same_acquisition(reference: WaveformData, waveform: WaveformData) -> bool:
     if (
-        waveform.selected_excitation_step != reference.selected_excitation_step
+        waveform.instrument != reference.instrument
+        or waveform.selected_excitation_step != reference.selected_excitation_step
         or waveform.t0 != reference.t0
         or waveform.dt != reference.dt
         or waveform.sample_unit != reference.sample_unit
@@ -23,6 +24,13 @@ def _same_acquisition(reference: WaveformData, waveform: WaveformData) -> bool:
         for name, samples in reference.channels.items()
     ):
         return False
+
+    if reference.instrument == "mcs":
+        a, b = waveform.mcs_frame, reference.mcs_frame
+        if a is None or b is None or (
+            a.pass_count, a.pass_preset, a.config_flags, a.core_version
+        ) != (b.pass_count, b.pass_preset, b.config_flags, b.core_version):
+            return False
 
     step = reference.selected_excitation_step
     return (

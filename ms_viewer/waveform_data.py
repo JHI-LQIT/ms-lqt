@@ -1,5 +1,8 @@
 from datetime import datetime
-from typing import Dict
+from typing import Dict, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .mcs_frame import MCSFrame
 
 import numpy as np
 
@@ -14,7 +17,7 @@ from .trapping_parameters import (
 
 class WaveformData:
     """
-    Container for oscilloscope waveform data.
+    Container for calibrated oscilloscope waveforms or MCS histograms.
 
     Attributes:
         t0 (float): Start time in seconds
@@ -37,6 +40,8 @@ class WaveformData:
         collector_metadata: str | None = None,
         *,
         sample_unit: str = "mV",
+        instrument: str = "picoscope",
+        mcs_frame: "MCSFrame | None" = None,
     ):
         """
         Initialize WaveformData.
@@ -69,6 +74,9 @@ class WaveformData:
         self.dt = dt
         self.channels = channels
         self.sample_unit = sample_unit
+        self.instrument = instrument
+        self.mcs_frame = mcs_frame
+        self.timestamp_source = "mqtt_receive" if instrument == "mcs" else "capture"
         self.timestamp = timestamp
         self.trapping_parameters = trapping_parameters
         self.selected_excitation_step = selected_excitation_step
@@ -77,7 +85,9 @@ class WaveformData:
         # Compute time axis
         N = lengths[0]
         self.mz, self.f_AC_kHz, self.rf_amp_V0p, self.time_ms, start_index, n_samples = (
-            self.calc_mz_values(dt, N, selected_excitation_step)
+            self.calc_mcs_mz_values(dt, N, selected_excitation_step)
+            if instrument == "mcs"
+            else self.calc_mz_values(dt, N, selected_excitation_step)
         )
 
         # Cut channels to match m/z length and sort by m/z
@@ -201,6 +211,49 @@ class WaveformData:
             n_samples,
         )
 
+    def calc_mcs_mz_values(
+        self, dt: float, N: int, step_index: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]:
+        """Map MCS bin starts onto the trap sequence's actual time grid.
+
+        The external trigger is assumed to coincide with sequence time zero.
+        Unlike the legacy scope mapping, the first bin can have a nonzero t0.
+        """
+        step = self.trapping_parameters.excitation_steps[step_index]
+        start_ms = self.trapping_parameters.calculate_step_start_time(step_index)
+        duration = step.step_duration_ms
+        t0_ms = self.t0 * 1000.0
+        dt_ms = dt * 1000.0
+
+        def bin_index(time_ms):
+            # Avoid excluding a boundary bin due solely to floating-point rounding.
+            index = np.ceil(np.nextafter((time_ms - t0_ms) / dt_ms, -np.inf))
+            return min(N, max(0, int(index)))
+
+        start = bin_index(start_ms)
+        end = bin_index(start_ms + duration)
+        if duration <= 0 or end <= start:
+            raise ValueError("MCS histogram does not overlap the selected excitation step")
+        times = t0_ms + np.arange(start, end, dtype=float) * dt_ms
+        fraction = np.clip((times - start_ms) / duration, 0.0, 1.0)
+
+        f_begin = step.frequency_begin_kHz
+        if not step.enable_frequency_sweep:
+            freq = np.full(len(times), f_begin)
+        elif step.frequency_ramp_type == "hyperbolic":
+            freq = 1.0 / ((1.0 - fraction) / f_begin
+                          + fraction / step.frequency_end_kHz)
+        else:
+            freq = f_begin + fraction * (step.frequency_end_kHz - f_begin)
+
+        rf_begin = step.rf_amplitude_begin_V0p
+        if step.enable_rf_amplitude_sweep:
+            rf = rf_begin + fraction * (step.rf_amplitude_end_V0p - rf_begin)
+        else:
+            rf = np.full(len(times), rf_begin)
+        mz = calculate_mz_from_rf_and_freq(self._multiplier, rf, freq)
+        return mz, freq, rf, times, start, end - start
+
     @classmethod
     def from_preprocessed(
         cls,
@@ -230,6 +283,9 @@ class WaveformData:
         instance.dt = source.dt
         instance.channels = channels
         instance.sample_unit = source.sample_unit
+        instance.instrument = source.instrument
+        instance.mcs_frame = source.mcs_frame
+        instance.timestamp_source = source.timestamp_source
         instance.timestamp = timestamp if timestamp is not None else source.timestamp
         instance.trapping_parameters = source.trapping_parameters
         instance.selected_excitation_step = source.selected_excitation_step

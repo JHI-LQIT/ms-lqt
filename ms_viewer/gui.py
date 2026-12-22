@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
     QAction,
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDockWidget,
     QDoubleSpinBox,
@@ -93,15 +94,42 @@ class MqttConfigDialog(QDialog):
         port_layout.addWidget(self.main_window.broker_port_input)
         primary_layout.addLayout(port_layout)
 
+        # Select exactly one waveform source. Trap and collector topics are shared.
+        source_layout = QHBoxLayout()
+        source_layout.addWidget(QLabel("Instrument:"))
+        self.main_window.instrument_input = QComboBox()
+        source = self.main_window.instrument_input
+        source.addItem("PicoScope / oscilloscope", "picoscope")
+        source.addItem("Multichannel Scaler (MCS)", "mcs")
+        source.setCurrentIndex(source.findData(self.main_window.state["mqtt"]["instrument"]))
+        source_layout.addWidget(source)
+        primary_layout.addLayout(source_layout)
+
         # Input topic
         input_layout = QHBoxLayout()
-        input_layout.addWidget(QLabel("Input Topic:"))
+        input_layout.addWidget(QLabel("Scope Topic:"))
         self.main_window.input_topic_input = QLineEdit()
         self.main_window.input_topic_input.setText(
             self.main_window.state["mqtt"]["input_topic"]
         )
         input_layout.addWidget(self.main_window.input_topic_input)
         primary_layout.addLayout(input_layout)
+
+        mcs_layout = QHBoxLayout()
+        mcs_layout.addWidget(QLabel("MCS Topic:"))
+        self.main_window.mcs_input_topic_input = QLineEdit(
+            self.main_window.state["mqtt"]["mcs_input_topic"]
+        )
+        mcs_layout.addWidget(self.main_window.mcs_input_topic_input)
+        primary_layout.addLayout(mcs_layout)
+
+        def update_source_fields():
+            is_mcs = source.currentData() == "mcs"
+            self.main_window.input_topic_input.setEnabled(not is_mcs)
+            self.main_window.mcs_input_topic_input.setEnabled(is_mcs)
+
+        source.currentIndexChanged.connect(update_source_fields)
+        update_source_fields()
 
         # Trapping parameters topic
         trapping_layout = QHBoxLayout()
@@ -158,7 +186,9 @@ class MqttConfigDialog(QDialog):
         self.main_window.disconnect_btn.clicked.connect(
             self.main_window.disconnect_mqtt
         )
-        self.main_window.disconnect_btn.setEnabled(False)
+        connected = self.main_window.mqtt_client.is_connected()
+        self.main_window.apply_mqtt_btn.setEnabled(not connected)
+        self.main_window.disconnect_btn.setEnabled(connected)
         primary_layout.addWidget(self.main_window.disconnect_btn)
 
         primary_group.setLayout(primary_layout)
@@ -558,6 +588,9 @@ class MainWindow(QMainWindow):
         _mqtt_btn = QPushButton("MQTT Configuration...")
         _mqtt_btn.clicked.connect(self._open_mqtt_config_dialog)
         mqtt_dock_layout.addWidget(_mqtt_btn)
+        self.instrument_label = QLabel()
+        mqtt_dock_layout.addWidget(self.instrument_label)
+        self._update_instrument_label()
         mqtt_dock_layout.addStretch()
         self._mqtt_dock = QDockWidget("MQTT", self)
         self._mqtt_dock.setObjectName("mqtt_dock")
@@ -796,8 +829,9 @@ class MainWindow(QMainWindow):
 
     def _open_mqtt_config_dialog(self):
         """Open the MQTT configuration dialog."""
-        dialog = MqttConfigDialog(self)
-        dialog.exec_()
+        if not hasattr(self, "_mqtt_config_dialog"):
+            self._mqtt_config_dialog = MqttConfigDialog(self)
+        self._mqtt_config_dialog.exec_()
 
     def _setup_xaxis_controls(self):
         """Set up x-axis selection controls."""
@@ -1010,13 +1044,10 @@ class MainWindow(QMainWindow):
         for i, ch_name in enumerate(channel_names):
             # Initialize scaling parameters if not present
             if ch_name not in self.channel_scaling:
-                self.channel_scaling[ch_name] = {"gain": 1.0, "offset": 0.0}
-
-            # Load from config if available
-            if ch_name in self.state.get("channel_scaling", {}):
-                config = self.state["channel_scaling"][ch_name]
-                self.channel_scaling[ch_name]["gain"] = config.get("gain", 1.0)
-                self.channel_scaling[ch_name]["offset"] = config.get("offset", 0.0)
+                config = self.state.get("channel_scaling", {}).get(ch_name, {})
+                self.channel_scaling[ch_name] = {
+                    "gain": config.get("gain", 1.0), "offset": config.get("offset", 0.0)
+                }
 
             if ch_name not in self.scaling_controls:
                 # Create new controls for this channel
@@ -1171,13 +1202,20 @@ class MainWindow(QMainWindow):
 
         self.plot_widget.setTitle(title)
 
+    def _update_instrument_label(self):
+        name = ("Multichannel Scaler" if self.state["mqtt"]["instrument"] == "mcs"
+                else "PicoScope / oscilloscope")
+        self.instrument_label.setText(f"Source: {name}")
+
     def _apply_mqtt_config_from_state(self):
         """Apply MQTT configuration from loaded state."""
         mqtt_config = self.state["mqtt"]
         self.mqtt_client.set_config(
             broker_host=mqtt_config["broker_host"],
             broker_port=mqtt_config["broker_port"],
-            input_topic=mqtt_config["input_topic"],
+            input_topic=(mqtt_config["mcs_input_topic"]
+                         if mqtt_config["instrument"] == "mcs"
+                         else mqtt_config["input_topic"]),
             trapping_parameters_topic=mqtt_config["trapping_parameters_topic"],
             collector_parameters_topic=mqtt_config.get(
                 "collector_parameters_topic", "lqt/collector/parameters"
@@ -1185,6 +1223,7 @@ class MainWindow(QMainWindow):
             output_topic=mqtt_config["output_topic"],
             client_id=mqtt_config.get("client_id", "waveform_viewer"),
             keepalive=mqtt_config.get("keepalive", 60),
+            instrument=mqtt_config["instrument"],
         )
 
     def _display_region(self, region: pg.LinearRegionItem):
@@ -1340,7 +1379,10 @@ class MainWindow(QMainWindow):
         """Apply MQTT configuration and connect."""
         broker_host = self.broker_host_input.text().strip()
         broker_port = self.broker_port_input.value()
-        input_topic = self.input_topic_input.text().strip()
+        instrument = self.instrument_input.currentData()
+        scope_topic = self.input_topic_input.text().strip()
+        mcs_topic = self.mcs_input_topic_input.text().strip()
+        input_topic = mcs_topic if instrument == "mcs" else scope_topic
         trapping_parameters_topic = self.trapping_parameters_topic_input.text().strip()
         collector_parameters_topic = (
             self.collector_parameters_topic_input.text().strip()
@@ -1351,6 +1393,8 @@ class MainWindow(QMainWindow):
         if (
             not broker_host
             or not input_topic
+            or "+" in input_topic or "#" in input_topic
+            or input_topic in (trapping_parameters_topic, collector_parameters_topic, output_topic)
             or not trapping_parameters_topic
             or not collector_parameters_topic
             or not output_topic
@@ -1359,34 +1403,68 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Invalid Configuration",
-                "Please fill in all MQTT configuration fields.",
+                "Fill in the MQTT fields; the selected input must be an exact topic distinct from metadata and output topics.",
             )
             return
 
+        # Stop the previous network thread before changing its parser/topic.
+        changed = (
+            instrument != self.mqtt_client.instrument
+            or input_topic != self.mqtt_client.input_topic
+            or broker_host != self.mqtt_client.broker_host
+            or broker_port != self.mqtt_client.broker_port
+        )
+        self.mqtt_client.disconnect_from_broker()
+        if changed:
+            self._reset_waveform_source()
+
         # Update state
+        self.state["mqtt"]["instrument"] = instrument
+        self.state["mqtt"]["mcs_input_topic"] = mcs_topic
         self.state["mqtt"]["broker_host"] = broker_host
         self.state["mqtt"]["broker_port"] = broker_port
-        self.state["mqtt"]["input_topic"] = input_topic
+        self.state["mqtt"]["input_topic"] = scope_topic
         self.state["mqtt"]["trapping_parameters_topic"] = trapping_parameters_topic
         self.state["mqtt"]["collector_parameters_topic"] = collector_parameters_topic
         self.state["mqtt"]["output_topic"] = output_topic
         self.state["mqtt"]["statistics_topic"] = statistics_topic
 
-        # Apply to MQTT client
-        self.mqtt_client.set_config(
-            broker_host,
-            broker_port,
-            input_topic,
-            trapping_parameters_topic,
-            collector_parameters_topic,
-            output_topic,
-        )
+        # Apply to MQTT client and persist the selected instrument.
+        self._apply_mqtt_config_from_state()
+        self._update_instrument_label()
+        self._update_plot_title()
+        state_manager.save_state(self.state_path, self.state)
 
         # Connect
         self.mqtt_client.connect()
 
         self.apply_mqtt_btn.setEnabled(False)
         self.disconnect_btn.setEnabled(True)
+
+    def _reset_waveform_source(self):
+        """Do not combine plots, pending results or ROI histories across sources."""
+        self._acquisition.reset_source()
+        self._pending_republish = False
+        self.current_waveform = self.original_waveform = None
+        self._roi_axis_mapping = None
+        self._last_channel_set = set()
+        self.trapping_params_received = False
+        for curve in self.plot_curves.values():
+            self.plot_widget.removeItem(curve)
+        self.plot_curves.clear()
+        for channel in list(self.scaling_controls):
+            widget = self.findChild(QWidget, f"scaling_{channel}")
+            if widget is not None:
+                self.scaling_layout.removeWidget(widget)
+                widget.deleteLater()
+        self.scaling_controls.clear()
+        self.export_csv_btn.setEnabled(False)
+        self.republish_btn.setEnabled(False)
+        self.current_statistics = []
+        self._num_averaged_waveforms = 0
+        self._update_statistics_table()
+        self._clear_statistics_history()
+        self._update_region_positions()
 
     def disconnect_mqtt(self):
         """Disconnect from MQTT broker."""
@@ -1628,6 +1706,14 @@ class MainWindow(QMainWindow):
             )
             return
 
+        if self.current_waveform.mcs_frame is not None:
+            client_to_use.publish(
+                topic_to_use, self.current_waveform.mcs_frame.payload,
+                units={"sample_unit": "counts"},
+            )
+            self.status_bar.showMessage("Original MCS histogram republished", 3000)
+            return
+
         units = {"sample_unit": self.current_waveform.sample_unit, "time_unit": "s"}
         # Check if we should use threaded payload building for large waveforms
         max_samples = max(len(data) for data in self.current_waveform.channels.values())
@@ -1661,7 +1747,9 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(bytes, object)
     def _auto_republish_raw_payload(self, payload: bytes, units=None):
-        """Forward the original PicoScope payload to the configured output broker."""
+        """Forward the original instrument payload to the configured output broker."""
+        if (payload[:4] == b"MCS1") != (self.mqtt_client.instrument == "mcs"):
+            return
         if not self.state["mqtt"].get("auto_republish_waveforms", True):
             return
         if not self.state["mqtt"].get("output_broker_enabled", False):
@@ -1730,7 +1818,8 @@ class MainWindow(QMainWindow):
         x_axis_mode: str,
     ):
         """Handle completion of plot data preparation from worker thread."""
-        if x_axis_mode == self.state["gui"].get("x_axis_mode", "mz"):
+        if (waveform.instrument == self.mqtt_client.instrument
+                and x_axis_mode == self.state["gui"].get("x_axis_mode", "mz")):
             self._update_plot_with_scaled_data(waveform, scaled_channels, x_axis_mode)
 
     def _on_export_complete(self, success: bool, message: str):
@@ -2084,7 +2173,7 @@ class MainWindow(QMainWindow):
 
     def _update_status_bar_connection(self, message: str):
         """Update status bar with connection info and trapping parameters status."""
-        parts = [message]
+        parts = [message, self.instrument_label.text()]
 
         trapping_params = self.mqtt_client.trapping_parameters
         if self.trapping_params_received and trapping_params is not None:
@@ -2241,6 +2330,8 @@ class MainWindow(QMainWindow):
         payload_data = {
             "timestamp": capture_time.isoformat(),
             "num_averaged_waveforms": self._num_averaged_waveforms,
+            "instrument": self.mqtt_client.instrument,
+            "timestamp_source": ("mqtt_receive" if self.mqtt_client.instrument == "mcs" else "capture"),
             "statistics": [stats.to_dict() for stats in self.current_statistics],
         }
 
@@ -2278,6 +2369,8 @@ class MainWindow(QMainWindow):
     @pyqtSlot(object)
     def on_waveform_received(self, waveform: WaveformData):
         """Handle received waveform data."""
+        if waveform.instrument != self.mqtt_client.instrument:
+            return
         self.current_waveform = waveform
         self.original_waveform = waveform  # Store original unmodified waveform
 
@@ -2394,7 +2487,7 @@ class MainWindow(QMainWindow):
         axis = self.plot_widget.getAxis("left")
         if axis.labelUnits != display_unit:
             axis.enableAutoSIPrefix(voltage_scale is not None)
-            self.plot_widget.setLabel("left", "Amplitude", units=display_unit)
+            self.plot_widget.setLabel("left", "Detector signal" if sample_unit == "counts" else "Amplitude", units=display_unit)
 
         # Update or create curves
         for i, ch_name in enumerate(channel_names):
@@ -2417,8 +2510,9 @@ class MainWindow(QMainWindow):
                 self.plot_curves[ch_name] = curve
 
         # Update title with timestamp and excitation step info
+        timestamp_label = "Received (UTC)" if waveform.instrument == "mcs" else "Last timestamp"
         timestamp_str = (
-            f"Last timestamp: {waveform.timestamp.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}"
+            f"{timestamp_label}: {waveform.timestamp.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}"
         )
         self._update_plot_title(timestamp_str)
 
