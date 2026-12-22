@@ -82,7 +82,19 @@ def export_waveform_to_csv(
                 f"# dt (s): {waveform.dt} "
                 f"# Number of Samples: {len(waveform.mz)}\n"
             )
-            csvfile.write(metadata)
+            csvfile.write(metadata.rstrip("\n") + " ")
+            csvfile.write(
+                f"# Instrument: {waveform.instrument} # Sample unit: {waveform.sample_unit} "
+                f"# Timestamp source: {waveform.timestamp_source}\n"
+            )
+            if waveform.mcs_frame is not None:
+                frame = waveform.mcs_frame
+                csvfile.write(
+                    f"# MCS sequence: {frame.sequence} # Pass count: {frame.pass_count} "
+                    f"# Dwell ticks: {frame.dwell_ticks} # Clock (Hz): {frame.system_clock_hz} "
+                    f"# Trigger delay ticks: {frame.trigger_delay_ticks} "
+                    f"# Config flags: 0x{frame.config_flags:08x}\n"
+                )
 
             # Write collector metadata if available
             if waveform.collector_metadata:

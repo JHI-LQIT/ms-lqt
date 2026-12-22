@@ -6,6 +6,7 @@ subscribes to waveform topics, and emits signals when data is received.
 """
 
 import logging
+from datetime import datetime, timezone
 from typing import Optional
 
 import paho.mqtt.client as mqtt
@@ -15,6 +16,7 @@ from PyQt5.QtCore import QObject, pyqtSignal
 
 from .data_model import PayloadParseError, parse_payload, parse_trapping_parameters
 from .trapping_parameters import TrapControls
+from .mcs_frame import decode_mcs_frame
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +48,7 @@ class MqttClient(QObject):
 
     # Qt signals
     waveform_for_forwarding = pyqtSignal(bytes, object)
-    raw_waveform_received = pyqtSignal(bytes)  # Original PicoScope MQTT payload
+    raw_waveform_received = pyqtSignal(bytes)  # Original instrument MQTT payload
     waveform_received = pyqtSignal(object)  # WaveformData
     trapping_parameters_received = pyqtSignal(object)  # TrapControls
     connection_state_changed = pyqtSignal(bool, str)  # connected, message
@@ -65,6 +67,7 @@ class MqttClient(QObject):
         self.broker_host = "localhost"
         self.broker_port = 1883
         self.input_topic = "lqt/picoscope/waveform"
+        self.instrument = "picoscope"
         self.trapping_parameters_topic = "lqt/trapping/parameters"
         self.collector_parameters_topic = "lqt/collector/parameters"
         self.output_topic = "lqt/lqt_ms/republish"
@@ -100,6 +103,8 @@ class MqttClient(QObject):
         output_topic: str,
         client_id: str = "ms_viewer",
         keepalive: int = 60,
+        *,
+        instrument: str = "picoscope",
     ):
         """
         Update MQTT configuration.
@@ -114,6 +119,9 @@ class MqttClient(QObject):
             client_id: MQTT client ID
             keepalive: Keep-alive interval in seconds
         """
+        if instrument not in ("picoscope", "mcs"):
+            raise ValueError(f"Unknown waveform instrument: {instrument}")
+        self.instrument = instrument
         self.broker_host = broker_host
         self.broker_port = broker_port
         self.input_topic = input_topic
@@ -335,13 +343,16 @@ class MqttClient(QObject):
         or error_occurred signal on failure.
         """
         if message.topic == self.input_topic:
+            if self.instrument == "mcs":
+                self._receive_mcs(message.payload)
+                return
             # Forwarding must not depend on local trapping parameters or the
             # selected GUI step. Consumers can parse the original payload with
             # their own, synchronized experiment parameters.
             properties = getattr(message, "properties", None)
             units = {
                 name: value
-                for name, value in getattr(properties, "UserProperty", ())
+                for name, value in (getattr(properties, "UserProperty", None) or ())
                 if name in ("sample_unit", "time_unit")
             }
             payload = bytes(message.payload)
@@ -414,3 +425,25 @@ class MqttClient(QObject):
                 error_msg = f"Failed to parse collector parameters payload: {e}"
                 logger.error(error_msg)
                 self.error_occurred.emit(error_msg)
+
+    def _receive_mcs(self, payload):
+        """Decode MCS1 frames; never treat detector counts as scope voltage."""
+        received_at = datetime.now(timezone.utc)
+        try:
+            frame = decode_mcs_frame(bytes(payload))
+            # Raw forwarding is independent of trap calibration, as for the scope.
+            self.raw_waveform_received.emit(frame.payload)
+            self.waveform_for_forwarding.emit(frame.payload, {"sample_unit": "counts"})
+            trap = self.trapping_parameters
+            step = self.selected_excitation_step
+            if trap is None or not 0 <= step < len(trap.excitation_steps):
+                return
+            if not trap.excitation_steps[step].step_active:
+                return
+            waveform = frame.to_waveform(
+                trap, step, self.collector_metadata, timestamp=received_at
+            )
+            self.waveform_received.emit(waveform)
+        except Exception as exc:
+            logger.warning("Failed to process MCS histogram: %s", exc)
+            self.error_occurred.emit(f"Failed to process MCS histogram: {exc}")

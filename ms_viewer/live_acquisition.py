@@ -248,6 +248,16 @@ class LiveAcquisitionController(QObject):
         self._pending_statistics = None
         self._accept_statistics_result = False
 
+    def reset_source(self):
+        """Discard queued work and suppress results from the previous source."""
+        self.clear_statistics()
+        self._pending_plot = None
+        self._accept_plot_result = False
+        self._waveform_count = 0
+        self._last_statistics_request = monotonic()
+        self._drop_count = 0
+        self.statistics_dropped.emit(0)
+
     def _start_statistics(self, request: StatisticsRequest):
         scans = list(self._scans) or [request.waveform]
         self._scans.clear()
